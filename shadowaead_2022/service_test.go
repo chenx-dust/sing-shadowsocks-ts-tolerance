@@ -26,7 +26,7 @@ func TestService(t *testing.T) {
 		return time.Now().Add(-30 * time.Second)
 	}
 
-	service, err := shadowaead_2022.NewService(method, psk[:], 500, &multiHandler{t, &wg}, shiftTime, 45*time.Second)
+	service, err := shadowaead_2022.NewService(method, psk[:], 500, &multiHandler{t, &wg}, shiftTime)
 	if err != nil {
 		t.Fatal(err)
 	}

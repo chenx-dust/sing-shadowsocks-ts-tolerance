@@ -23,7 +23,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/common/replay"
 	"github.com/sagernet/sing/common/udpnat"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -42,7 +41,6 @@ type Service struct {
 	keySaltLength int
 	handler       shadowsocks.Handler
 	timeFunc      func() time.Time
-	tsTolerance   time.Duration
 
 	constructor      func(key []byte) (cipher.AEAD, error)
 	blockConstructor func(key []byte) (cipher.Block, error)
@@ -50,12 +48,11 @@ type Service struct {
 	udpBlockCipher   cipher.Block
 	psk              []byte
 
-	replayFilter replay.Filter
-	udpNat       *udpnat.Service[uint64]
-	udpSessions  *cache.LruCache[uint64, *serverUDPSession]
+	udpNat      *udpnat.Service[uint64]
+	udpSessions *cache.LruCache[uint64, *serverUDPSession]
 }
 
-func NewServiceWithPassword(method string, password string, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time, tsTolerance time.Duration) (shadowsocks.Service, error) {
+func NewServiceWithPassword(method string, password string, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time) (shadowsocks.Service, error) {
 	if password == "" {
 		return nil, ErrMissingPSK
 	}
@@ -63,18 +60,16 @@ func NewServiceWithPassword(method string, password string, udpTimeout int64, ha
 	if err != nil {
 		return nil, E.Cause(err, "decode psk")
 	}
-	return NewService(method, psk, udpTimeout, handler, timeFunc, tsTolerance)
+	return NewService(method, psk, udpTimeout, handler, timeFunc)
 }
 
-func NewService(method string, psk []byte, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time, tsTolerance time.Duration) (shadowsocks.Service, error) {
+func NewService(method string, psk []byte, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time) (shadowsocks.Service, error) {
 	s := &Service{
-		name:        method,
-		handler:     handler,
-		timeFunc:    timeFunc,
-		tsTolerance: tsTolerance,
+		name:     method,
+		handler:  handler,
+		timeFunc: timeFunc,
 
-		replayFilter: replay.NewSimple(2 * tsTolerance),
-		udpNat:       udpnat.New[uint64](udpTimeout, handler),
+		udpNat: udpnat.New[uint64](udpTimeout, handler),
 		udpSessions: cache.New[uint64, *serverUDPSession](
 			cache.WithAge[uint64, *serverUDPSession](udpTimeout),
 			cache.WithUpdateAgeOnGet[uint64, *serverUDPSession](),
@@ -158,10 +153,6 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, metadata M.M
 
 	requestSalt := header[:s.keySaltLength]
 
-	if !s.replayFilter.Check(requestSalt) {
-		return ErrSaltNotUnique
-	}
-
 	requestKey := SessionKey(s.psk, requestSalt, s.keySaltLength)
 	readCipher, err := s.constructor(requestKey)
 	if err != nil {
@@ -194,9 +185,6 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, metadata M.M
 	}
 
 	diff := s.time().Sub(time.Unix(int64(epoch), 0))
-	if diff.Abs() > s.tsTolerance {
-		return E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff.String())
-	}
 
 	var length uint16
 	err = binary.Read(reader, binary.BigEndian, &length)
@@ -467,10 +455,6 @@ process:
 		goto returnErr
 	}
 	diff := s.time().Sub(time.Unix(int64(epoch), 0))
-	if diff.Abs() > s.tsTolerance {
-		err = E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff.String())
-		goto returnErr
-	}
 
 	var paddingLen uint16
 	err = binary.Read(buffer, binary.BigEndian, &paddingLen)

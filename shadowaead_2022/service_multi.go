@@ -43,10 +43,10 @@ func NewMultiServiceWithPassword[U comparable](method string, password string, u
 	if err != nil {
 		return nil, E.Cause(err, "decode psk")
 	}
-	return NewMultiService[U](method, iPSK, udpTimeout, handler, timeFunc, tsTolerance)
+	return NewMultiService[U](method, iPSK, udpTimeout, handler, timeFunc)
 }
 
-func NewMultiService[U comparable](method string, iPSK []byte, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time, tsTolerance time.Duration) (*MultiService[U], error) {
+func NewMultiService[U comparable](method string, iPSK []byte, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time) (*MultiService[U], error) {
 	switch method {
 	case "2022-blake3-aes-128-gcm":
 	case "2022-blake3-aes-256-gcm":
@@ -54,7 +54,7 @@ func NewMultiService[U comparable](method string, iPSK []byte, udpTimeout int64,
 		return nil, os.ErrInvalid
 	}
 
-	ss, err := NewService(method, iPSK, udpTimeout, handler, timeFunc, tsTolerance)
+	ss, err := NewService(method, iPSK, udpTimeout, handler, timeFunc)
 	if err != nil {
 		return nil, err
 	}
@@ -139,9 +139,6 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 		return shadowaead.ErrBadHeader
 	}
 	requestSalt := requestHeader[:s.keySaltLength]
-	if !s.replayFilter.Check(requestSalt) {
-		return ErrSaltNotUnique
-	}
 
 	var _eiHeader [aes.BlockSize]byte
 	eiHeader := _eiHeader[:]
@@ -204,9 +201,6 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 		return E.Cause(err, "read timestamp")
 	}
 	diff := s.time().Sub(time.Unix(int64(epoch), 0))
-	if diff.Abs() > s.tsTolerance {
-		return E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff.String())
-	}
 	var length uint16
 	err = binary.Read(reader, binary.BigEndian, &length)
 	if err != nil {
@@ -354,10 +348,6 @@ process:
 		goto returnErr
 	}
 	diff := s.time().Sub(time.Unix(int64(epoch), 0))
-	if diff.Abs() > s.tsTolerance {
-		err = E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff.String())
-		goto returnErr
-	}
 
 	var paddingLen uint16
 	err = binary.Read(buffer, binary.BigEndian, &paddingLen)
