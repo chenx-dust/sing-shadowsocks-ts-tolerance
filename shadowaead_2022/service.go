@@ -8,7 +8,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"io"
-	"math"
 	mRand "math/rand"
 	"net"
 	"os"
@@ -16,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sagernet/sing-shadowsocks"
+	shadowsocks "github.com/sagernet/sing-shadowsocks"
 	"github.com/sagernet/sing-shadowsocks/shadowaead"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -43,6 +42,7 @@ type Service struct {
 	keySaltLength int
 	handler       shadowsocks.Handler
 	timeFunc      func() time.Time
+	tsTolerance   time.Duration
 
 	constructor      func(key []byte) (cipher.AEAD, error)
 	blockConstructor func(key []byte) (cipher.Block, error)
@@ -55,7 +55,7 @@ type Service struct {
 	udpSessions  *cache.LruCache[uint64, *serverUDPSession]
 }
 
-func NewServiceWithPassword(method string, password string, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time) (shadowsocks.Service, error) {
+func NewServiceWithPassword(method string, password string, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time, tsTolerance time.Duration) (shadowsocks.Service, error) {
 	if password == "" {
 		return nil, ErrMissingPSK
 	}
@@ -63,16 +63,17 @@ func NewServiceWithPassword(method string, password string, udpTimeout int64, ha
 	if err != nil {
 		return nil, E.Cause(err, "decode psk")
 	}
-	return NewService(method, psk, udpTimeout, handler, timeFunc)
+	return NewService(method, psk, udpTimeout, handler, timeFunc, tsTolerance)
 }
 
-func NewService(method string, psk []byte, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time) (shadowsocks.Service, error) {
+func NewService(method string, psk []byte, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time, tsTolerance time.Duration) (shadowsocks.Service, error) {
 	s := &Service{
-		name:     method,
-		handler:  handler,
-		timeFunc: timeFunc,
+		name:        method,
+		handler:     handler,
+		timeFunc:    timeFunc,
+		tsTolerance: tsTolerance,
 
-		replayFilter: replay.NewSimple(60 * time.Second),
+		replayFilter: replay.NewSimple(2 * tsTolerance),
 		udpNat:       udpnat.New[uint64](udpTimeout, handler),
 		udpSessions: cache.New[uint64, *serverUDPSession](
 			cache.WithAge[uint64, *serverUDPSession](udpTimeout),
@@ -192,9 +193,9 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, metadata M.M
 		return err
 	}
 
-	diff := int(math.Abs(float64(s.time().Unix() - int64(epoch))))
-	if diff > 30 {
-		return E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff, "s")
+	diff := s.time().Sub(time.Unix(int64(epoch), 0))
+	if diff.Abs() > s.tsTolerance {
+		return E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff.String())
 	}
 
 	var length uint16
@@ -238,6 +239,7 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, metadata M.M
 		uPSK:        s.psk,
 		headerType:  headerType,
 		requestSalt: requestSalt,
+		timeDiff:    diff,
 	}
 
 	protocolConn.reader = reader
@@ -256,6 +258,7 @@ type serverConn struct {
 	reader      *shadowaead.Reader
 	writer      *shadowaead.Writer
 	requestSalt []byte
+	timeDiff    time.Duration
 }
 
 func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
@@ -283,7 +286,7 @@ func (c *serverConn) writeResponse(payload []byte) (n int, err error) {
 
 	headerFixedChunk := buf.NewSize(1 + 8 + c.keySaltLength + 2)
 	common.Must(headerFixedChunk.WriteByte(headerType))
-	common.Must(binary.Write(headerFixedChunk, binary.BigEndian, uint64(c.time().Unix())))
+	common.Must(binary.Write(headerFixedChunk, binary.BigEndian, uint64(c.time().Add(-c.timeDiff).Unix())))
 	common.Must1(headerFixedChunk.Write(c.requestSalt))
 	common.Must(binary.Write(headerFixedChunk, binary.BigEndian, uint16(payloadLen)))
 
@@ -463,9 +466,9 @@ process:
 	if err != nil {
 		goto returnErr
 	}
-	diff := int(math.Abs(float64(s.time().Unix() - int64(epoch))))
-	if diff > 30 {
-		err = E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff, "s")
+	diff := s.time().Sub(time.Unix(int64(epoch), 0))
+	if diff.Abs() > s.tsTolerance {
+		err = E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff.String())
 		goto returnErr
 	}
 
@@ -484,7 +487,7 @@ process:
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 	s.udpNat.NewPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) N.PacketWriter {
-		return &serverPacketWriter{s, conn, natConn, session, s.udpBlockCipher}
+		return &serverPacketWriter{s, conn, natConn, session, s.udpBlockCipher, diff}
 	})
 	return nil
 }
@@ -499,6 +502,7 @@ type serverPacketWriter struct {
 	nat            N.PacketConn
 	session        *serverUDPSession
 	udpBlockCipher cipher.Block
+	timeDiff       time.Duration
 }
 
 func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
@@ -533,7 +537,7 @@ func (w *serverPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socks
 		binary.Write(header, binary.BigEndian, w.session.sessionId),
 		binary.Write(header, binary.BigEndian, w.session.nextPacketId()),
 		header.WriteByte(HeaderTypeServer),
-		binary.Write(header, binary.BigEndian, uint64(w.time().Unix())),
+		binary.Write(header, binary.BigEndian, uint64(w.time().Add(-w.timeDiff).Unix())),
 		binary.Write(header, binary.BigEndian, w.session.remoteSessionId),
 		binary.Write(header, binary.BigEndian, uint16(paddingLen)), // padding length
 	)

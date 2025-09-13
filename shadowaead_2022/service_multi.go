@@ -8,12 +8,11 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"io"
-	"math"
 	"net"
 	"os"
 	"time"
 
-	"github.com/sagernet/sing-shadowsocks"
+	shadowsocks "github.com/sagernet/sing-shadowsocks"
 	"github.com/sagernet/sing-shadowsocks/shadowaead"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
@@ -36,7 +35,7 @@ type MultiService[U comparable] struct {
 	uCipher  map[U]cipher.Block
 }
 
-func NewMultiServiceWithPassword[U comparable](method string, password string, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time) (*MultiService[U], error) {
+func NewMultiServiceWithPassword[U comparable](method string, password string, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time, tsTolerance time.Duration) (*MultiService[U], error) {
 	if password == "" {
 		return nil, ErrMissingPSK
 	}
@@ -44,10 +43,10 @@ func NewMultiServiceWithPassword[U comparable](method string, password string, u
 	if err != nil {
 		return nil, E.Cause(err, "decode psk")
 	}
-	return NewMultiService[U](method, iPSK, udpTimeout, handler, timeFunc)
+	return NewMultiService[U](method, iPSK, udpTimeout, handler, timeFunc, tsTolerance)
 }
 
-func NewMultiService[U comparable](method string, iPSK []byte, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time) (*MultiService[U], error) {
+func NewMultiService[U comparable](method string, iPSK []byte, udpTimeout int64, handler shadowsocks.Handler, timeFunc func() time.Time, tsTolerance time.Duration) (*MultiService[U], error) {
 	switch method {
 	case "2022-blake3-aes-128-gcm":
 	case "2022-blake3-aes-256-gcm":
@@ -55,7 +54,7 @@ func NewMultiService[U comparable](method string, iPSK []byte, udpTimeout int64,
 		return nil, os.ErrInvalid
 	}
 
-	ss, err := NewService(method, iPSK, udpTimeout, handler, timeFunc)
+	ss, err := NewService(method, iPSK, udpTimeout, handler, timeFunc, tsTolerance)
 	if err != nil {
 		return nil, err
 	}
@@ -204,9 +203,9 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 	if err != nil {
 		return E.Cause(err, "read timestamp")
 	}
-	diff := int(math.Abs(float64(s.time().Unix() - int64(epoch))))
-	if diff > 30 {
-		return E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff, "s")
+	diff := s.time().Sub(time.Unix(int64(epoch), 0))
+	if diff.Abs() > s.tsTolerance {
+		return E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff.String())
 	}
 	var length uint16
 	err = binary.Read(reader, binary.BigEndian, &length)
@@ -247,6 +246,7 @@ func (s *MultiService[U]) NewConnection0(ctx context.Context, conn net.Conn, met
 		uPSK:        uPSK,
 		headerType:  headerType,
 		requestSalt: requestSalt,
+		timeDiff:    diff,
 	}
 
 	protocolConn.reader = reader
@@ -353,9 +353,9 @@ process:
 	if err != nil {
 		goto returnErr
 	}
-	diff := int(math.Abs(float64(s.time().Unix() - int64(epoch))))
-	if diff > 30 {
-		err = E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff, "s")
+	diff := s.time().Sub(time.Unix(int64(epoch), 0))
+	if diff.Abs() > s.tsTolerance {
+		err = E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff.String())
 		goto returnErr
 	}
 
@@ -375,7 +375,7 @@ process:
 	metadata.Protocol = "shadowsocks"
 	metadata.Destination = destination
 	s.udpNat.NewContextPacket(ctx, sessionId, buffer, metadata, func(natConn N.PacketConn) (context.Context, N.PacketWriter) {
-		return auth.ContextWithUser(ctx, user), &serverPacketWriter{s.Service, conn, natConn, session, s.uCipher[user]}
+		return auth.ContextWithUser(ctx, user), &serverPacketWriter{s.Service, conn, natConn, session, s.uCipher[user], diff}
 	})
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-shadowsocks/shadowaead_2022"
 	"github.com/sagernet/sing/common"
@@ -21,7 +22,11 @@ func TestService(t *testing.T) {
 
 	var wg sync.WaitGroup
 
-	service, err := shadowaead_2022.NewService(method, psk[:], 500, &multiHandler{t, &wg}, nil)
+	shiftTime := func() time.Time {
+		return time.Now().Add(-30 * time.Second)
+	}
+
+	service, err := shadowaead_2022.NewService(method, psk[:], 500, &multiHandler{t, &wg}, shiftTime, 45*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
